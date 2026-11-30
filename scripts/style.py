@@ -432,7 +432,8 @@ import re, random
 SOURCE = {'path': None, 'dur': 0.0}
 
 def lang(e):
-    return 'ar' if any(is_ar(str(v)) for v in e.o.values()) else 'en'
+    """Card language follows the main text; stickers (note, new) can be in another language."""
+    return 'ar' if any(is_ar(str(v)) for k, v in e.o.items() if k not in ('note', 'new', 'pill')) else 'en'
 
 def ui_font(e, size, weight=600):
     return font('cairo' if lang(e) == 'ar' else 'inter', size, weight)

@@ -30,7 +30,7 @@ def back_out(t, s=1.6): t = clamp(t) - 1; return 1 + t * t * ((s + 1) * t + s)
 
 # ---------------------------------------------------------------- fonts & text
 FONT_FILES = {'cairo': 'Cairo.ttf', 'kufi': 'ReemKufi.ttf', 'amiri': 'Amiri-Bold.ttf', 'amiri-reg': 'Amiri-Regular.ttf',
-              'ruqaa': 'ArefRuqaa-Bold.ttf', 'inter': 'Inter.ttf', 'serif-it': 'PlayfairDisplay-Italic.ttf'}
+              'ruqaa': 'ArefRuqaa-Bold.ttf', 'inter': 'Inter.ttf', 'serif-it': 'PlayfairDisplay-Italic.ttf', 'serif': 'PlayfairDisplay.ttf'}
 _fc = {}
 def font(name, size, weight=None):
     k = (name, int(size), weight)
@@ -294,8 +294,8 @@ class Cover(Base):
         c.zoom(1.0 + float(e.get('push', 0.07)) * ease_inout(lt / max(e.d, 0.1)))
     def masthead(self, c, e):
         if 'mast' in e.cache: return e.cache['mast']
-        s = e.get('text', 'سوشيال'); fname = e.get('font', 'amiri')
-        f = fit_font(fname, s, c.W * 0.9, c.W * 0.36, None)
+        s = e.get('text', 'سوشيال'); fname = e.get('font', 'amiri' if is_ar(s) else 'serif')
+        f = fit_font(fname, s, c.W * 0.9, c.W * 0.36, None if is_ar(s) else 800)
         m, ms = text_masks(s, f, 14, max(2, int(f.size * 0.025)))
         w, h = m.size
         grad = np.zeros((h, w, 3), np.float32)                          # gold foil: light-dark-light
@@ -337,7 +337,7 @@ class Cover(Base):
         fr = Image.new('RGBA', (W, H), (0, 0, 0, 0)); fd = ImageDraw.Draw(fr); inset = W * 0.03
         fd.rectangle([inset, inset, W - inset, H - inset], outline=acc + (230,), width=3)
         paste(c.front, fr, W / 2, H / 2, a * ease_out(lt / 0.4))
-        issue = e.get('issue', 'العدد 01  ·  2026'); fi = font('cairo', W * 0.03, 600)
+        issue = e.get('issue', 'العدد 01  ·  2026' if is_ar(e.get('text', 'سوشيال')) else 'ISSUE 01  ·  2026'); fi = font('cairo', W * 0.03, 600)
         im2 = solid(text_mask(issue, fi, pad=4), CREAM)
         iy = max(inset + W * 0.05, cy - foil.size[1] * 0.52)
         paste(c.front, im2, W / 2, iy, a * ease_out((lt - 0.2) / 0.3))
@@ -346,16 +346,17 @@ class Cover(Base):
             paste(c.front, ln, W / 2 + sgn * (im2.size[0] / 2 + W * 0.13), iy, a * ease_out((lt - 0.2) / 0.3))
         # cover lines, right-aligned for Arabic, sliding in one by one
         lines = [s.strip() for s in str(e.get('lines', 'قواعد جديدة|للسوشيال ميديا|كيفاش تولّي ترند')).split('|') if s.strip()]
-        y = H * float(e.get('lines_y', 0.7)); right = W * 0.92
+        y = H * float(e.get('lines_y', 0.7)); right, left = W * 0.92, W * 0.08
         for i, s in enumerate(lines):
             first = i == 0
-            f = fit_font('cairo', s, W * 0.62, W * (0.08 if first else 0.055), 900 if first else 700)
+            if is_ar(s): f = fit_font('cairo', s, W * 0.62, W * (0.08 if first else 0.055), 900 if first else 700)
+            else: f = fit_font('serif' if first else 'inter', s, W * 0.62, W * (0.085 if first else 0.05), 800 if first else 600)
             mk = text_mask(s, f, pad=8)
             col = acc if first else CREAM
             p = ease_out((lt - 0.55 - i * 0.18) / 0.35)
             if p <= 0: y += mk.size[1] * 1.0; continue
             shadow = solid(mk.filter(ImageFilter.GaussianBlur(8)), (0, 0, 0), 0.6)
-            x = right - mk.size[0] / 2 + (1 - p) * W * 0.12
+            x = right - mk.size[0] / 2 + (1 - p) * W * 0.12 if is_ar(s) else left + mk.size[0] / 2 - (1 - p) * W * 0.12
             paste(c.front, shadow, x + 3, y + 5, a * p)
             paste(c.front, solid(mk, col), x, y, a * p)
             y += mk.size[1] * 1.0
@@ -376,7 +377,7 @@ class Neon(Base):
         if 'tube' in e.cache: return e.cache['tube']
         rows = e.lines('سوشيال')
         col = np.array(hexcol(e.get('color'), (255, 184, 92)), np.float32)
-        fs = [fit_font(e.get('font', 'kufi'), s, c.W * 0.86, c.W * (0.3 if len(rows) == 1 else 0.2), 700) for s in rows]
+        fs = [fit_font(e.get('font', 'kufi' if is_ar(s) else 'serif-it'), s, c.W * 0.86, c.W * (0.3 if len(rows) == 1 else 0.2), 700) for s in rows]
         ms = [text_mask(s, f, pad=int(c.W * 0.12)) for s, f in zip(rows, fs)]
         w = max(m.size[0] for m in ms); gap = -int(c.W * 0.2)
         h = sum(m.size[1] for m in ms) + gap * (len(ms) - 1)

@@ -17,8 +17,18 @@ FONTS, MODELS = os.path.join(ROOT, 'fonts'), os.path.join(ROOT, 'models')
 # ---------------------------------------------------------------- palette
 CREAM, BROWN, GOLD, DGOLD, ESPRESSO = (244, 236, 225), (78, 46, 32), (217, 183, 126), (176, 128, 62), (24, 16, 12)
 
+BRIGHT = {'pink': (255, 79, 163), 'rose': (255, 79, 163), 'روز': (255, 79, 163), 'وردي': (255, 79, 163),
+          'purple': (168, 98, 255), 'mauve': (168, 98, 255), 'موف': (168, 98, 255), 'بنفسجي': (168, 98, 255),
+          'yellow': (255, 210, 0), 'أصفر': (255, 210, 0), 'اصفر': (255, 210, 0),
+          'green': (38, 214, 120), 'أخضر': (38, 214, 120), 'اخضر': (38, 214, 120),
+          'blue': (30, 144, 255), 'أزرق': (30, 144, 255), 'ازرق': (30, 144, 255),
+          'gold': (217, 183, 126), 'ذهبي': (217, 183, 126), 'red': (232, 44, 60), 'أحمر': (232, 44, 60), 'احمر': (232, 44, 60),
+          'white': (255, 255, 255), 'أبيض': (255, 255, 255), 'black': (20, 20, 20), 'أسود': (20, 20, 20)}
+RAINBOW = ['pink', 'yellow', 'green', 'blue', 'purple']
+
 def hexcol(s, default):
     if not s: return default
+    if str(s).strip().lower() in BRIGHT: return BRIGHT[str(s).strip().lower()]
     s = s.lstrip('#')
     return tuple(int(s[i:i + 2], 16) for i in (0, 2, 4)) if len(s) == 6 else default
 
@@ -708,29 +718,71 @@ class News(Base):
 # ================================================================= 6. زوم / zoom
 @effect('zoom', 'زوم', 'The camera pushes into one side and a glass graph pops beside your head, pulls back, then the other side with a second graph')
 class Zoom(Base):
-    def plan(self, c, e):
-        lt, d = e.lt(c.t), e.d; zmax = clamp(float(e.get('zoom', 1.75)), 1.1, 2.0)
-        half = d / 2
+    def timing(self, c, e):
+        lt, d = e.lt(c.t), e.d; half = d / 2
         side = 0 if lt < half else 1; p = (lt - side * half) / half
         k = ease_inout(p / 0.28) * (1 - ease_inout((p - 0.78) / 0.22))
-        return side, p, k, 1 + (zmax - 1) * k
+        return side, p, k
+
+    def corner(self, c, e, side):
+        """Strongest push towards this side's top corner that keeps the whole head in frame
+        and still leaves room for the card (left, right or above the head)."""
+        key = ('corner', side)
+        if key in e.cache: return e.cache[key]
+        W, H = c.W, c.H; zmax = clamp(float(e.get('zoom', 1.8)), 1.15, 2.0)
+        m = c.fw * 0.5; L, R, T, B = c.fx - m, c.fx + c.fw + m, c.fy - c.fh * 0.5, c.fy + c.fh * 1.1
+        mid = (L + R) / 2; py = 0.0; best = None
+        corner_x = 0.0 if side == 0 else float(W)
+        for j in range(13):
+            px = corner_x + (mid - corner_x) * j / 12
+            z = zmax
+            while z >= 1.12:
+                f = lambda v, o: o + z * (v - o)
+                box = (f(L, px), f(R, px), f(T, py), f(B, py))
+                if box[0] >= W * 0.01 and box[1] <= W * 0.99 and box[3] <= H * 0.97 and self.regions(W, H, box, side):
+                    if not best or z > best[0] + 1e-6: best = (z, px)
+                    break
+                z -= 0.05
+        z, px = best if best else (1.12, corner_x)
+        e.cache[key] = (z, px, py); return e.cache[key]
+
+    @staticmethod
+    def regions(W, H, box, side):
+        L, R, T, B = box; ratio, cap = 0.87, W * 0.48; out = []
+        regs = {'left': (W * 0.03, L - W * 0.02, H * 0.04, H * 0.62), 'right': (R + W * 0.02, W * 0.97, H * 0.04, H * 0.62),
+                'top': (W * 0.03, W * 0.97, H * 0.03, T - H * 0.015)}
+        for name, (x0, x1, y0, y1) in regs.items():
+            w = min(cap, x1 - x0, (y1 - y0) / ratio)
+            if w >= W * 0.3: out.append((w * (1.25 if (name == 'left') == (side == 0) and name != 'top' else 1.0), name, w, x0, x1, y0, y1))
+        return sorted(out, reverse=True)
+
     def camera(self, c, e):
-        side, p, k, z = self.plan(c, e)
-        sx = -1 if side == 0 else 1
-        px = clamp(c.fcx + sx * c.W * 0.24, c.W * 0.05, c.W * 0.95); py = max(0, c.fy - c.fh * 0.25)
-        c.zoom(z, px, py)
+        side, p, k = self.timing(c, e)
+        zt, px, py = self.corner(c, e, side)
+        c.zoom(1 + (zt - 1) * k, px, py)
         e.cache['state'] = (side, p, k)
+
+    def place(self, c, side):
+        W, H = c.W, c.H; m = c.fw * 0.5
+        regs = self.regions(W, H, (c.fx - m, c.fx + c.fw + m, c.fy - c.fh * 0.5, c.fy + c.fh * 1.1), side)
+        if not regs: return None
+        _, name, w, x0, x1, y0, y1 = regs[0]; h = w * 0.87
+        if name == 'top': cx = (x0 + w / 2) if side == 0 else (x1 - w / 2); cy = (y0 + y1) / 2
+        else: cx = (x0 + w / 2) if name == 'left' else (x1 - w / 2); cy = clamp(c.fcy - c.fh * 0.1, y0 + h / 2, y1 - h / 2)
+        return cx, cy, w, h
+
     def front(self, c, e):
         side, p, k = e.cache.get('state', (0, 0, 0))
         kk = back_out((p - 0.22) / 0.25) * (1 - ease_inout((p - 0.74) / 0.16))
         if kk <= 0.01: return
-        W, H = c.W, c.H; ar = lang(e) == 'ar'; acc = hexcol(e.get('accent'), GOLD)
+        W, H = c.W, c.H; ar = lang(e) == 'ar'
+        cols = [hexcol(x.strip(), GOLD) for x in str(e.get('colors', 'green|pink')).split('|')] + [GOLD, GOLD]
+        acc = cols[side]
         labels = [s.strip() for s in str(e.get('text', 'المتابعين|المشاهدات' if ar else 'Followers|Views')).split('|')] + ['', '']
         tos = [s.strip() for s in str(e.get('to', '197K|672K')).split('|')] + ['100', '100']
-        w, h = W * 0.46, W * 0.4
-        if c.fcx > W / 2: cx = max(W * 0.03 + w / 2, min(c.fx - W * 0.03 - w / 2, W * 0.5))
-        else: cx = min(W * 0.97 - w / 2, max(c.fx + c.fw + W * 0.03 + w / 2, W * 0.5))
-        cy = clamp(c.fcy - c.fh * 0.15, h / 2 + H * 0.04, H * 0.55)
+        pl = self.place(c, side)
+        if not pl: return
+        cx, cy, w, h = pl
         s = 0.75 + 0.25 * min(kk, 1.1); a = clamp(kk)
         glass(c.front, cx, cy, w * s, h * s, alpha=a, dark=0.12)
         card = Image.new('RGBA', (int(w), int(h)), (0, 0, 0, 0)); d = ImageDraw.Draw(card)
@@ -738,7 +790,7 @@ class Zoom(Base):
         card_text(d, (w * 0.08, h * 0.1), labels[side], ui_font(e, w * 0.075, 600), (255, 255, 255, 230))
         card_text(d, (w * 0.08, h * 0.2), count(tos[side], gp), font('inter', w * 0.17, 800), (255, 255, 255, 255))
         badge = e.get('growth', '+24%|+41%').split('|') + ['', '']
-        card_text(d, (w * 0.92, h * 0.12), badge[side], font('inter', w * 0.065, 700), (140, 255, 170, 255), 'ra')
+        card_text(d, (w * 0.92, h * 0.12), badge[side], font('inter', w * 0.065, 700), acc + (255,), 'ra')
         x0, x1, y0, y1 = w * 0.08, w * 0.92, h * 0.5, h * 0.9
         for g in range(4):
             yy = y0 + (y1 - y0) * g / 3; d.line([(x0, yy), (x1, yy)], fill=(255, 255, 255, 40), width=1)
@@ -750,10 +802,10 @@ class Zoom(Base):
             m = max(2, int(n * gp))
             poly = pts[:m] + [(pts[m - 1][0], y1), (x0, y1)]
             area = Image.new('L', card.size, 0); ImageDraw.Draw(area).polygon(poly, fill=90)
-            card.alpha_composite(solid(area.filter(ImageFilter.GaussianBlur(4)), (120, 255, 160)))
-            d = ImageDraw.Draw(card); d.line(pts[:m], fill=(140, 255, 170, 255), width=max(4, int(w * 0.013)), joint='curve')
+            card.alpha_composite(solid(area.filter(ImageFilter.GaussianBlur(4)), acc))
+            d = ImageDraw.Draw(card); d.line(pts[:m], fill=acc + (255,), width=max(4, int(w * 0.013)), joint='curve')
             ex, ey = pts[m - 1]; rr = w * 0.018
-            d.ellipse([ex - rr * 2, ey - rr * 2, ex + rr * 2, ey + rr * 2], fill=(140, 255, 170, 70)); d.ellipse([ex - rr, ey - rr, ex + rr, ey + rr], fill=(255, 255, 255, 255))
+            d.ellipse([ex - rr * 2, ey - rr * 2, ex + rr * 2, ey + rr * 2], fill=acc + (70,)); d.ellipse([ex - rr, ey - rr, ex + rr, ey + rr], fill=(255, 255, 255, 255))
         else:
             vals = [0.3, 0.45, 0.4, 0.62, 0.55, 0.8, 1.0]; nb = len(vals); bw = (x1 - x0) / nb * 0.62
             for j, v in enumerate(vals):

@@ -69,3 +69,14 @@ Claude يثبّت في صور أوّلاً، يصلّح أي حاجة تغطّي
 
 ## Credits
 Face detection: [OpenCV YuNet](https://github.com/opencv/opencv_zoo) (MIT). Person cut-out: [MediaPipe Selfie Segmenter](https://ai.google.dev/edge/mediapipe/solutions/vision/image_segmenter) (Apache 2.0). Fonts: Cairo, Amiri, Reem Kufi, Aref Ruqaa, Inter, Playfair Display, Anton (SIL OFL) and Permanent Marker (Apache 2.0), from Google Fonts; licences in `fonts/` and `models/`.
+
+## الرخصة · Licence
+
+**مجانية، أما ممنوع تتباع وممنوع تتعاود تتعطى.** *(Free to use, no resale, no redistribution.)*
+
+- ✅ تستعملها مجاناً، تعمل بيها محتوى لروحك، وتخدم بيها لناس أخرى (clients، براندات) حتى بفلوس.
+- ✅ الفيديوهات اللي تعملها ملكك.
+- ❌ ممنوع تبيعها، ولا تعاود تنشرها ولا تعطيها لناس أخرى (zip، Drive، كورس، باك، تطبيق…).
+- 🔗 تحب تعطيها لحد؟ ابعثلو الرابط هذا: https://github.com/rawyazarrad-glitch/style
+
+النص الكامل في [`LICENSE`](LICENSE). الخطوط والنماذج عندهم رخصهم متاعهم (`fonts/` و`models/`).

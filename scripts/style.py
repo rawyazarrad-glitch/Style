@@ -40,7 +40,8 @@ def back_out(t, s=1.6): t = clamp(t) - 1; return 1 + t * t * ((s + 1) * t + s)
 
 # ---------------------------------------------------------------- fonts & text
 FONT_FILES = {'cairo': 'Cairo.ttf', 'kufi': 'ReemKufi.ttf', 'amiri': 'Amiri-Bold.ttf', 'amiri-reg': 'Amiri-Regular.ttf',
-              'ruqaa': 'ArefRuqaa-Bold.ttf', 'inter': 'Inter.ttf', 'serif-it': 'PlayfairDisplay-Italic.ttf', 'serif': 'PlayfairDisplay.ttf'}
+              'ruqaa': 'ArefRuqaa-Bold.ttf', 'inter': 'Inter.ttf', 'serif-it': 'PlayfairDisplay-Italic.ttf', 'serif': 'PlayfairDisplay.ttf',
+              'marker': 'PermanentMarker-Regular.ttf', 'anton': 'Anton-Regular.ttf'}
 _fc = {}
 def font(name, size, weight=None):
     k = (name, int(size), weight)
@@ -891,6 +892,323 @@ class Orbit(Base):
         sm = Image.new('L', (w + 80, h + 80), 0); sm.paste(im2.getchannel('A'), (40, 40))
         paste(dst, solid(sm.filter(ImageFilter.GaussianBlur(16)), (0, 0, 0), 0.45), x + w * 0.03, y + h * 0.05, a)
         paste(dst, im2, x, y, a)
+
+
+
+# ================================================================= marker stickers (arrows, scribbles)
+def bezier(p0, p1, p2, p3, n=40):
+    out = []
+    for i in range(n + 1):
+        t = i / n; u = 1 - t
+        out.append((u ** 3 * p0[0] + 3 * u * u * t * p1[0] + 3 * u * t * t * p2[0] + t ** 3 * p3[0],
+                    u ** 3 * p0[1] + 3 * u * u * t * p1[1] + 3 * u * t * t * p2[1] + t ** 3 * p3[1]))
+    return out
+
+def marker_layer(W, H, strokes, color, width, prog, seed=1, head=True):
+    """Hand-drawn marker strokes as a full-frame RGBA layer. strokes: list of point lists; prog 0..1 draws them in order."""
+    im = Image.new('RGBA', (W, H), (0, 0, 0, 0)); d = ImageDraw.Draw(im); rnd = random.Random(seed)
+    total = sum(len(s) for s in strokes); budget = int(total * clamp(prog)); last = None
+    for s in strokes:
+        if budget <= 1: break
+        pts = s[:budget]; budget -= len(s)
+        for pass_ in range(2):                                   # two slightly offset passes = marker texture
+            jit = [(x + rnd.uniform(-1, 1) * width * 0.06, y + rnd.uniform(-1, 1) * width * 0.06) for x, y in pts]
+            d.line(jit, fill=color + (235 if pass_ == 0 else 150,), width=int(width * (1 if pass_ == 0 else 0.8)), joint='curve')
+            r = width / 2
+            for x, y in (jit[0], jit[-1]): d.ellipse([x - r, y - r, x + r, y + r], fill=color + (235,))
+        last = pts
+    if head and last and prog >= 0.999 and len(last) > 3:            # arrow head at the end of the last stroke
+        (x0, y0), (x1, y1) = last[-4], last[-1]
+        ang = math.atan2(y1 - y0, x1 - x0); L = width * 3.2
+        for da in (2.55, -2.55):
+            d.line([(x1, y1), (x1 + L * math.cos(ang + da), y1 + L * math.sin(ang + da))], fill=color + (235,), width=int(width))
+            d.ellipse([x1 + L * math.cos(ang + da) - width / 2, y1 + L * math.sin(ang + da) - width / 2,
+                       x1 + L * math.cos(ang + da) + width / 2, y1 + L * math.sin(ang + da) + width / 2], fill=color + (235,))
+    return im
+
+def sticker_text(s, size, color, angle=0, stroke=None):
+    f = font('ruqaa' if is_ar(s) else 'marker', size)
+    m, ms = text_masks(s, f, int(size * 0.3), max(3, int(size * 0.09)))
+    im = solid(ms, stroke or (255, 255, 255)); im = Image.alpha_composite(im, solid(m, color))
+    return im.rotate(angle, resample=Image.BICUBIC, expand=True) if angle else im
+
+
+# ================================================================= 8. عدّاد / counter
+@effect('counter', 'عدّاد', 'A big liquid-glass card under your chin: the graph climbs, the number counts up, and a marker arrow points at it')
+class Counter(Base):
+    def front(self, c, e):
+        a = e.env(c.t, 0.01, 0.3); lt = e.lt(c.t)
+        k = back_out(lt / 0.45)
+        if a <= 0 or k <= 0: return
+        W, H = c.W, c.H; ar = lang(e) == 'ar'
+        acc = hexcol(e.get('color'), BRIGHT['green']); stk = hexcol(e.get('sticker_color'), BRIGHT['yellow'])
+        w, h = W * 0.84, W * 0.48
+        cy = clamp(c.fy + c.fh + H * 0.045 + h / 2, h / 2 + H * 0.3, H * 0.94 - h / 2)
+        s = 0.8 + 0.2 * min(k, 1.1); al = a * clamp(k)
+        glass(c.front, W / 2, cy, w * s, h * s, alpha=al, dark=0.18)
+        card = Image.new('RGBA', (int(w), int(h)), (0, 0, 0, 0)); d = ImageDraw.Draw(card)
+        gp = clamp((lt - 0.3) / max(0.6, e.d * 0.55))
+        lab = e.get('text', 'المتابعين' if ar else 'Followers'); lf = ui_font(e, w * 0.045, 600)
+        if is_ar(lab): card_text(d, (w * 0.94, h * 0.1), lab, lf, (255, 255, 255, 230), 'ra')
+        else: card_text(d, (w * 0.06, h * 0.1), lab, lf, (255, 255, 255, 230))
+        frm, to = e.get('from', '0'), e.get('to', '1.2M')
+        v0, _, _ = parse_num(frm); v1, suf, dec = parse_num(to)
+        num = fmt_num(v0 + (v1 - v0) * ease_out(gp), suf, dec, v1)
+        nf = font('inter', w * 0.13, 800)
+        nx = w * 0.94 if is_ar(lab) else w * 0.06
+        card_text(d, (nx, h * 0.19), num, nf, (255, 255, 255, 255), 'ra' if is_ar(lab) else 'la')
+        gr = e.get('growth', '+38%'); gf = font('inter', w * 0.04, 800); gw = gf.getlength(gr) + w * 0.05
+        gx = w * 0.06 if is_ar(lab) else w * 0.94 - gw
+        d.rounded_rectangle([gx, h * 0.1, gx + gw, h * 0.1 + w * 0.07], w * 0.035, fill=acc + (255,))
+        d.text((gx + gw / 2, h * 0.1 + w * 0.035), gr, font=gf, fill=(20, 20, 20, 255), anchor='mm')
+        x0, x1, y0, y1 = w * 0.06, w * 0.94, h * 0.5, h * 0.9
+        for g in range(4):
+            yy = y0 + (y1 - y0) * g / 3; d.line([(x0, yy), (x1, yy)], fill=(255, 255, 255, 38), width=1)
+        n = 40; pts = []
+        for j in range(n):
+            tt = j / (n - 1); v = 0.06 + 0.86 * tt ** 2.1 + 0.035 * math.sin(tt * 14)
+            pts.append((x0 + (x1 - x0) * tt, y1 - (y1 - y0) * v))
+        mm = max(2, int(n * gp))
+        area = Image.new('L', card.size, 0); ImageDraw.Draw(area).polygon(pts[:mm] + [(pts[mm - 1][0], y1), (x0, y1)], fill=110)
+        grad = Image.linear_gradient('L').resize(card.size).point(lambda v: 255 - v)
+        area = Image.fromarray((np.asarray(area, np.float32) * np.asarray(grad, np.float32) / 255).astype(np.uint8))
+        card.alpha_composite(solid(area, acc)); d = ImageDraw.Draw(card)
+        glow = Image.new('RGBA', card.size, (0, 0, 0, 0)); ImageDraw.Draw(glow).line(pts[:mm], fill=acc + (200,), width=int(w * 0.025), joint='curve')
+        card.alpha_composite(blur_rgba(glow, w * 0.01)); d = ImageDraw.Draw(card)
+        d.line(pts[:mm], fill=acc + (255,), width=max(4, int(w * 0.01)), joint='curve')
+        ex, ey = pts[mm - 1]; rr = w * 0.014
+        d.ellipse([ex - rr * 2.4, ey - rr * 2.4, ex + rr * 2.4, ey + rr * 2.4], fill=acc + (80,)); d.ellipse([ex - rr, ey - rr, ex + rr, ey + rr], fill=(255, 255, 255, 255))
+        paste(c.front, card.resize((int(w * s), int(h * s))), W / 2, cy, al)
+        # marker arrow + note, pointing at the number
+        ap = (lt - 0.75) / 0.45
+        if ap > 0:
+            note = e.get('note', 'في 30 يوم!' if ar else 'in 30 days!')
+            rtl = is_ar(lab)
+            nt = sticker_text(note, W * 0.062, stk, angle=-6 if rtl else 6, stroke=(30, 20, 15))
+            card_top = cy - h / 2
+            # note sits in the corner above the card, on the side away from the face
+            right_side = c.fcx < W / 2 if not rtl else c.fcx < W / 2
+            nx = (W * 0.97 - nt.size[0] / 2) if right_side else (W * 0.03 + nt.size[0] / 2)
+            ny = card_top - nt.size[1] * 0.35
+            num_x = (W / 2 + w / 2 - w * 0.3) if rtl else (W / 2 - w / 2 + w * 0.45)
+            num_y = card_top + h * 0.27
+            sx = nx - nt.size[0] * 0.45 if right_side else nx + nt.size[0] * 0.45
+            sy = ny + nt.size[1] * 0.25
+            path = bezier((sx, sy), (sx - (W * 0.08 if right_side else -W * 0.08), sy + W * 0.02),
+                          (num_x + (W * 0.1 if right_side else -W * 0.1), num_y - W * 0.06), (num_x + (W * 0.03 if right_side else -W * 0.03), num_y - W * 0.01))
+            paste(c.front, marker_layer(W, H, [path], stk, W * 0.011, ap, seed=3), W / 2, H / 2, a)
+            pk = back_out((lt - 0.7) / 0.3)
+            if pk > 0: paste(c.front, nt.resize((max(1, int(nt.size[0] * clamp(pk, 0, 1.2))), max(1, int(nt.size[1] * clamp(pk, 0, 1.2))))), nx, ny, a * clamp(pk))
+
+
+# ================================================================= 9. شطب / strike
+@effect('strike', 'شطب', 'A huge word wipes in behind your head, then a bright marker slash crosses it out; optionally a new word is scribbled in')
+class Strike(Base):
+    def word(self, c, e):
+        if 'w' in e.cache: return e.cache['w']
+        s = e.get('text', 'Boring'); ar = is_ar(s)
+        f = fit_font('cairo' if ar else 'serif', s, c.W * 0.92, c.W * (0.36 if ar else 0.32), 1000 if ar else 900)
+        m, ms = text_masks(s, f, 20, max(2, int(f.size * 0.02)))
+        col = hexcol(e.get('word_color'), CREAM)
+        im = Image.alpha_composite(solid(ms, (60, 36, 24), 0.9), solid(m, col))
+        e.cache['w'] = (im, m, ar); return e.cache['w']
+    def camera(self, c, e):
+        lt = e.lt(c.t); at = float(e.get('at', 0.75))
+        sh = (lt - at - 0.18)
+        if 0 < sh < 0.22:
+            amp = c.W * 0.012 * (1 - sh / 0.22)
+            c.transform(np.array([[1, 0, amp * math.sin(sh * 90)], [0, 1, amp * math.cos(sh * 70)]], np.float32))
+    def behind(self, c, e):
+        a = e.env(c.t, 0.01, 0.25); lt = e.lt(c.t)
+        if a <= 0: return
+        W, H = c.W, c.H; im, m, ar = self.word(c, e)
+        cy = clamp(c.fy - im.size[1] * 0.15, im.size[1] * 0.5 + H * 0.03, H * 0.42)
+        wp = ease_out(lt / 0.4)
+        w, h = im.size; cut = int(w * wp)
+        if cut < 2: return
+        part = im.crop((w - cut, 0, w, h)) if ar else im.crop((0, 0, cut, h))
+        px = (W / 2 + w / 2 - cut / 2) if ar else (W / 2 - w / 2 + cut / 2)
+        sh = solid(part.getchannel('A').filter(ImageFilter.GaussianBlur(14)), (20, 10, 5), 0.6)
+        paste(c.behind, sh, px + 8, cy + 12, a); paste(c.behind, part, px, cy, a)
+        at = float(e.get('at', 0.75)); sp = (lt - at) / 0.18
+        if sp > 0:
+            col = hexcol(e.get('color'), BRIGHT['red'])
+            # the slash: slightly tilted, ink extends past the word
+            x0, x1 = W / 2 - w * 0.52, W / 2 + w * 0.52; y0, y1 = cy + h * 0.06, cy - h * 0.04
+            if ar: x0, x1, y0, y1 = x1, x0, y1, y0
+            path = bezier((x0, y0), (x0 + (x1 - x0) * 0.35, y0 - h * 0.05), (x0 + (x1 - x0) * 0.65, y1 + h * 0.03), (x1, y1), 50)
+            paste(c.behind, marker_layer(W, H, [path], col, h * 0.11, sp, seed=7, head=False), W / 2, H / 2, a)
+        e.cache['cy'] = cy
+    def front(self, c, e):
+        new = e.get('new')
+        if not new: return
+        a = e.env(c.t, 0.01, 0.25); lt = e.lt(c.t); at = float(e.get('at', 0.75))
+        k = back_out((lt - at - 0.3) / 0.3)
+        if a <= 0 or k <= 0: return
+        W, H = c.W, c.H; col = hexcol(e.get('new_color'), BRIGHT['pink'])
+        im, m, ar = self.word(c, e); cy = e.cache.get('cy', H * 0.2)
+        st = sticker_text(new, W * 0.12, col, angle=-7 if not ar else 7, stroke=(255, 255, 255))
+        ty = max(st.size[1] / 2 + H * 0.02, cy - im.size[1] * 0.55)
+        tx = W * 0.7 if not ar else W * 0.3
+        sc = clamp(k, 0, 1.15)
+        paste(c.front, st.resize((max(1, int(st.size[0] * sc)), max(1, int(st.size[1] * sc)))), tx, ty, a * clamp(k))
+
+
+# ================================================================= 10. كولاج / collage
+@effect('collage', 'كولاج', 'Black and white you, a giant bright word glowing behind your head, three bold lines slam in with a camera shake and film grain')
+class Collage(Base):
+    def slams(self, e):
+        n = len(self.lines(e)); return [0.0] + [0.35 + 0.25 * i for i in range(n)]
+    def lines(self, e):
+        return [s.strip() for s in str(e.get('lines', 'خطوة وحدة.|كل المنصات.|بلا حدود.' if is_ar(e.get('text', '')) else 'One clip.|Every platform.|Zero limits.')).split('|') if s.strip()]
+    def camera(self, c, e):
+        a = e.env(c.t, 0.06, 0.2); lt = e.lt(c.t)
+        c.img = grade(c.img, 'bw', a)
+        for t0 in self.slams(e):
+            sh = lt - t0 - 0.12
+            if 0 < sh < 0.18:
+                amp = c.W * 0.014 * (1 - sh / 0.18)
+                c.transform(np.array([[1, 0, amp * math.sin(sh * 110)], [0, 1, amp * math.cos(sh * 95)]], np.float32))
+    def behind(self, c, e):
+        a = e.env(c.t, 0.06, 0.2); lt = e.lt(c.t)
+        if a <= 0: return
+        W, H = c.W, c.H; c.behind[:] = c.behind * (1 - 0.45 * a)
+        if 'word' not in e.cache:
+            s = e.get('text', 'VIRAL'); col = hexcol(e.get('color'), BRIGHT['pink'])
+            f = fit_font('cairo' if is_ar(s) else 'anton', s, W * 0.96, W * 0.42, 1000 if is_ar(s) else None)
+            m = text_mask(s, f, pad=int(W * 0.06))
+            glow = solid(m.filter(ImageFilter.GaussianBlur(W * 0.03)), col, 0.9)
+            e.cache['word'] = (Image.alpha_composite(glow, solid(m, col)), m.size)
+        im, (w, h) = e.cache['word']
+        k = ease_out(lt / 0.18); sc = 1.35 - 0.35 * k
+        cy = clamp(c.fy - h * 0.12, h * 0.42, H * 0.4)
+        paste(c.behind, im.resize((int(w * sc), int(h * sc))), W / 2, cy, a * clamp(k * 1.5))
+    def front(self, c, e):
+        a = e.env(c.t, 0.06, 0.2); lt = e.lt(c.t)
+        if a <= 0: return
+        W, H = c.W, c.H; lines = self.lines(e); col = hexcol(e.get('color'), BRIGHT['pink'])
+        y = H * float(e.get('lines_y', 0.7))
+        for i, s in enumerate(lines):
+            t0 = 0.35 + 0.25 * i; k = ease_out((lt - t0) / 0.14)
+            f = fit_font('cairo' if is_ar(s) else 'inter', s, W * 0.86, W * 0.1, 900)
+            m = text_mask(s, f, pad=10); w, h = m.size
+            if k > 0:
+                fill = col if i == 1 else (255, 255, 255)
+                im = Image.alpha_composite(solid(m.filter(ImageFilter.GaussianBlur(10)), (0, 0, 0), 0.7), solid(m, fill))
+                sc = 1.6 - 0.6 * k
+                x = (W * 0.93 - w / 2) if is_ar(s) else (W * 0.07 + w / 2)
+                paste(c.front, im.resize((max(1, int(w * sc)), max(1, int(h * sc)))), x, y, a * clamp(k * 1.4))
+            y += h * 0.92
+        tag = e.get('tag', '● REC  ·  2026')
+        tf = font('inter', W * 0.028, 700)
+        paste(c.front, solid(text_mask(tag, tf, pad=4), col), W * 0.07 + text_w(tf, tag) / 2, H * 0.955, a)
+        if 'grain' not in e.cache:
+            rng = np.random.default_rng(5); e.cache['grain'] = [rng.normal(0, 9, (H // 2, W // 2)).astype(np.float32) for _ in range(4)]
+        g = cv2.resize(e.cache['grain'][int(lt * 24) % 4], (W, H), interpolation=cv2.INTER_NEAREST)
+        c.front[:] = np.clip(c.front + g[..., None] * a, 0, 255)
+
+
+# ================================================================= tools: كومنت / comment, ستوديو / studio
+@effect('comment', 'كومنت', 'End card: "Comment «WORD»" with your looks popping in as a grid and a marker arrow (covers the video while it shows)')
+class Comment(Base):
+    def thumbs(self, c, e, tw, th):
+        if 'th' in e.cache: return e.cache['th']
+        folder = e.get('images'); imgs = []
+        if folder and os.path.isdir(folder):
+            for f in sorted(os.listdir(folder)):
+                if f.lower().endswith(('.png', '.jpg', '.jpeg', '.webp')): imgs.append(np.asarray(Image.open(os.path.join(folder, f)).convert('RGB')))
+        if not imgs:
+            dur = SOURCE['dur'] or 5; imgs = grab_frames([dur * (0.05 + 0.8 * j / 9) for j in range(10)], 360, 640)
+        out = []; looks = ['none', 'bw', 'warm', 'cool', 'pop']
+        for j, im in enumerate(imgs[:10]):
+            src = im.astype(np.float32); lk = looks[j % 5]
+            if lk == 'bw': src = grade(src, 'bw')
+            elif lk == 'warm': src = grade(src, 'warm')
+            elif lk == 'cool': src = np.clip((src * np.array([0.88, 1.0, 1.15]) - 128) * 1.1 + 128, 0, 255)
+            elif lk == 'pop': src = np.clip((src - 128) * 1.3 + 128, 0, 255)
+            h0, w0 = src.shape[:2]; zz = 1 + 0.25 * (j % 3)                    # vary the framing too
+            ch, cw = int(h0 / zz), int(w0 / zz); y0 = int((h0 - ch) * 0.3); x0 = (w0 - cw) // 2
+            t = Image.fromarray(src[y0:y0 + ch, x0:x0 + cw].astype(np.uint8)).resize((tw, th), Image.LANCZOS).convert('RGBA')
+            t.putalpha(rrect_mask(tw, th, tw * 0.1)); out.append(t)
+        e.cache['th'] = out; return out
+    def front(self, c, e):
+        lt = e.lt(c.t); a = ease_out(lt / 0.25)
+        if a <= 0: return
+        W, H = c.W, c.H; word = e.get('text', 'STYLE'); ar = is_ar(word)
+        bg = hexcol(e.get('bg'), CREAM); ink = hexcol(e.get('ink'), BROWN); col = hexcol(e.get('color'), BRIGHT['pink'])
+        frame = np.empty_like(c.front); frame[:] = np.array(bg, np.float32)
+        l1 = e.get('line1', 'اكتبولي' if ar else 'Comment'); l2 = e.get('line2', 'في الكومنت' if ar else '')
+        sub = e.get('sub', 'ونبعثلكم الكل بالتفصيل' if ar else "and I'll send you everything")
+        dy = (1 - ease_out(lt / 0.35)) * H * 0.02
+        f1 = fit_font('cairo' if is_ar(l1) else 'serif', l1, W * 0.86, W * 0.1, 700); paste(frame, solid(text_mask(l1, f1, 6), ink), W / 2, H * 0.1 + dy)
+        k = back_out((lt - 0.15) / 0.35)
+        f2 = fit_font('cairo' if ar else 'serif-it', f'«{word}»' if ar else f'“{word}”', W * 0.9, W * 0.17, 900 if ar else 800)
+        wm = text_mask(f'«{word}»' if ar else f'“{word}”', f2, 10)
+        if k > 0:
+            wi = solid(wm, col); sc = clamp(k, 0, 1.15)
+            paste(frame, wi.resize((max(1, int(wi.size[0] * sc)), max(1, int(wi.size[1] * sc)))), W / 2, H * 0.205, clamp(k))
+        y = H * 0.29
+        if l2:
+            f3 = fit_font('cairo' if is_ar(l2) else 'serif', l2, W * 0.8, W * 0.075, 700); paste(frame, solid(text_mask(l2, f3, 6), ink), W / 2, y + dy); y += H * 0.055
+        fs = fit_font('cairo' if is_ar(sub) else 'inter', sub, W * 0.78, W * 0.042, 700)
+        pw = text_w(fs, sub) + W * 0.09; ph = W * 0.085
+        pill = Image.new('RGBA', (int(pw), int(ph)), (0, 0, 0, 0)); pd = ImageDraw.Draw(pill)
+        pd.rounded_rectangle([0, 0, pw - 1, ph - 1], ph / 2, fill=ink + (255,)); pd.text((pw / 2, ph / 2), sub, font=fs, fill=bg + (255,), anchor='mm', **tkw(sub))
+        paste(frame, pill, W / 2, y + ph * 0.3 + dy)
+        tw, th = int(W * 0.17), int(W * 0.17 * 16 / 9); gap = W * 0.018
+        gx = (W - (5 * tw + 4 * gap)) / 2 + tw / 2; gy = y + ph + H * 0.04 + th / 2
+        for j, t in enumerate(self.thumbs(c, e, tw, th)):
+            p = back_out((lt - 0.3 - j * 0.06) / 0.3)
+            if p <= 0: continue
+            sc = 0.7 + 0.3 * clamp(p, 0, 1.1); im = t.resize((int(tw * sc), int(th * sc)))
+            x = gx + (j % 5) * (tw + gap); yy = gy + (j // 5) * (th + gap)
+            sh = Image.new('L', (im.size[0] + 60, im.size[1] + 60), 0); sh.paste(im.getchannel('A'), (30, 30))
+            paste(frame, solid(sh.filter(ImageFilter.GaussianBlur(12)), (60, 40, 30), 0.35), x + 4, yy + 10, clamp(p))
+            paste(frame, im, x, yy, clamp(p))
+        ap = (lt - 0.6) / 0.4
+        if ap > 0:
+            wx = W / 2 + (wm.size[0] / 2 + W * 0.02) * (-1 if ar else 1)
+            sx = W * (0.12 if ar else 0.88); path = bezier((sx, H * 0.33), (sx, H * 0.27), (wx + (-1 if ar else 1) * W * 0.06, H * 0.25), (wx, H * 0.215))
+            paste(frame, marker_layer(W, H, [path], hexcol(e.get('arrow_color'), BRIGHT['yellow']), W * 0.013, ap, seed=11), W / 2, H / 2)
+        c.front[:] = c.front * (1 - a) + frame * a
+
+
+@effect('studio', 'ستوديو', 'Typing screen: "the studio", your round photo, and a command typing itself before the next look (covers the video while it shows)')
+class Studio(Base):
+    def front(self, c, e):
+        lt = e.lt(c.t); d = e.d; W, H = c.W, c.H
+        if 'bg' not in e.cache:
+            g = np.linspace(0, 1, H, dtype=np.float32)[:, None, None]
+            bg = np.array(ESPRESSO, np.float32) * (1 - g) + np.array((44, 29, 21), np.float32) * g
+            bg = np.repeat(bg, W, axis=1)
+            glow = np.zeros((H, W), np.float32); cv2.ellipse(glow, (W // 2, H // 2), (int(W * 0.4), int(H * 0.25)), 0, 0, 360, 1.0, -1)
+            glow = cv2.GaussianBlur(glow, (0, 0), W * 0.15)[..., None]
+            e.cache['bg'] = bg * (1 - 0.55 * glow) + np.array((120, 78, 45), np.float32) * 0.55 * glow
+            e.cache['av'] = face_chip(c, W * 0.14)
+        frame = e.cache['bg'].copy(); acc = hexcol(e.get('color'), GOLD)
+        title = e.get('title', 'the studio'); tf = font('serif-it' if not is_ar(title) else 'amiri', W * 0.06, 500 if not is_ar(title) else None)
+        paste(frame, solid(text_mask(title, tf, 6), acc), W / 2, H * 0.13)
+        lab = e.get('label', '')
+        if lab: paste(frame, solid(text_mask(lab, font('inter', W * 0.028, 600), 4), (200, 180, 160)), W / 2, H * 0.172)
+        cmd = e.get('text', '/style neon'); fs = W * 0.048
+        while font('inter', fs, 600).getlength(cmd) > W * 0.5: fs -= 2
+        f = font('inter', fs, 600)
+        cw, ch = W * 0.84, W * 0.2; k = ease_out(lt / 0.2)
+        card = Image.new('RGBA', (int(cw), int(ch)), (0, 0, 0, 0)); cd = ImageDraw.Draw(card)
+        cd.rounded_rectangle([0, 0, cw - 1, ch - 1], ch * 0.23, fill=(58, 40, 30, 235), outline=acc + (200,), width=3)
+        av = e.cache['av'].resize((int(ch * 0.7), int(ch * 0.7))); card.alpha_composite(av, (int(ch * 0.15), int(ch * 0.15)))
+        tk = clamp((lt - 0.12) / max(0.3, d * 0.55)); txt = cmd[:int(round(len(cmd) * tk))]
+        tx = ch * 1.0; cd.text((tx, ch / 2), txt, font=f, fill=CREAM + (255,), anchor='lm')
+        if tk < 1 or int(lt * 4) % 2 == 0:
+            xx = tx + f.getlength(txt) + 6; cd.rectangle([xx, ch / 2 - fs * 0.55, xx + 5, ch / 2 + fs * 0.55], fill=acc + (255,))
+        br = ch * 0.22 * (0.88 if d * 0.75 < lt < d * 0.85 else 1); bx, by = cw - ch * 0.38, ch / 2
+        cd.ellipse([bx - br, by - br, bx + br, by + br], fill=(acc if tk >= 1 else (120, 100, 80)) + (255,))
+        cd.polygon([(bx, by - br * 0.45), (bx - br * 0.38, by + br * 0.05), (bx + br * 0.38, by + br * 0.05)], fill=ESPRESSO + (255,))
+        cd.rectangle([bx - br * 0.11, by - br * 0.05, bx + br * 0.11, by + br * 0.48], fill=ESPRESSO + (255,))
+        paste(frame, card, W / 2, H / 2 + (1 - k) * H * 0.03)
+        fl = clamp((lt - (d - 0.12)) / 0.12)
+        if fl > 0: frame = frame * (1 - 0.85 * fl) + np.array(CREAM, np.float32) * 0.85 * fl
+        c.front[:] = frame
 
 
 # ---------------------------------------------------------------- renderer

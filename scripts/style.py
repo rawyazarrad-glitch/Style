@@ -414,6 +414,433 @@ class Neon(Base):
         c.person_dim = 1 - 0.18 * dim
 
 
+
+# ================================================================= shared UI helpers (glass cards, numbers)
+import re, random
+
+SOURCE = {'path': None, 'dur': 0.0}
+
+def lang(e):
+    return 'ar' if any(is_ar(str(v)) for v in e.o.values()) else 'en'
+
+def ui_font(e, size, weight=600):
+    return font('cairo' if lang(e) == 'ar' else 'inter', size, weight)
+
+def rrect_mask(w, h, r, ss=2):
+    m = Image.new('L', (w * ss, h * ss), 0)
+    ImageDraw.Draw(m).rounded_rectangle([0, 0, w * ss - 1, h * ss - 1], r * ss, fill=255)
+    return m.resize((w, h), Image.LANCZOS)
+
+def glass(dst, cx, cy, w, h, r=None, alpha=1.0, frost=0.2, tint=(255, 255, 255), dark=0.0, shadow=True):
+    """A frosted-glass panel centred at (cx, cy): blurs what is under it, lifts it, adds a rim highlight and a soft shadow."""
+    w, h = int(w), int(h)
+    if w < 8 or h < 8 or alpha <= 0.01: return
+    r = r if r is not None else min(w, h) * 0.12
+    H, W = dst.shape[:2]
+    x0, y0 = int(cx - w / 2), int(cy - h / 2)
+    if shadow:
+        sm = rrect_mask(w, h, r).filter(ImageFilter.GaussianBlur(max(6, w * 0.04)))
+        pad = Image.new('L', (w + 120, h + 120), 0); pad.paste(sm, (60, 60))
+        paste(dst, solid(pad.filter(ImageFilter.GaussianBlur(18)), (10, 6, 4), 0.38), cx + w * 0.02, cy + h * 0.05, alpha)
+    xa, ya, xb, yb = max(0, x0), max(0, y0), min(W, x0 + w), min(H, y0 + h)
+    if xa >= xb or ya >= yb: return
+    reg = dst[ya:yb, xa:xb]
+    sw, sh = max(2, (xb - xa) // 5), max(2, (yb - ya) // 5)
+    bl = cv2.GaussianBlur(cv2.resize(reg, (sw, sh), interpolation=cv2.INTER_AREA), (0, 0), 3.2)
+    bl = cv2.resize(bl, (xb - xa, yb - ya), interpolation=cv2.INTER_CUBIC)
+    bl = bl * (1 - frost) + np.array(tint, np.float32) * frost
+    bl = bl * (1 - dark) + 8
+    # light gradient across the glass (brighter at the top-left)
+    gy = np.linspace(1.10, 0.96, yb - ya, dtype=np.float32)[:, None, None]
+    bl = np.clip(bl * gy, 0, 255)
+    m = np.asarray(rrect_mask(w, h, r), np.float32)[ya - y0:yb - y0, xa - x0:xb - x0, None] / 255 * alpha
+    dst[ya:yb, xa:xb] = reg * (1 - m) + bl * m
+    # rim: bright hairline, stronger at the top
+    rim = Image.new('RGBA', (w, h), (0, 0, 0, 0)); rd = ImageDraw.Draw(rim)
+    rd.rounded_rectangle([1, 1, w - 2, h - 2], r, outline=(255, 255, 255, 170), width=3)
+    gm = Image.linear_gradient('L').resize((w, h)).point(lambda v: 255 - int(v * 0.75))
+    rim.putalpha(Image.fromarray((np.asarray(rim.getchannel('A'), np.float32) * np.asarray(gm, np.float32) / 255).astype(np.uint8)))
+    paste(dst, rim, x0 + w / 2, y0 + h / 2, alpha)
+
+def parse_num(s):
+    m = re.match(r'\s*([+-]?[\d.,]+)\s*([KkMmBb%]?)', str(s))
+    if not m: return 0.0, '', 0
+    raw = m.group(1).replace(',', ''); dec = len(raw.split('.')[1]) if '.' in raw else 0
+    return float(raw), m.group(2).upper(), dec
+
+def fmt_num(v, suf, dec, final):
+    if suf in ('K', 'M', 'B'):
+        d = dec if dec else (1 if final < 10 else 0)
+        return f'{v:.{d}f}{suf}'
+    if suf == '%': return f'{v:.{dec}f}%'
+    return f'{int(round(v)):,}'
+
+def count(s, k):
+    v, suf, dec = parse_num(s); return fmt_num(v * ease_out(k), suf, dec, v)
+
+def card_text(d, xy, s, f, fill, anchor='la'):
+    d.text(xy, s, font=f, fill=fill, anchor=anchor, **tkw(s))
+
+def face_chip(c, size):
+    """A round avatar cut from the current frame around the face."""
+    r = max(c.fw, c.fh) * 0.75
+    x0, y0 = int(max(0, c.fcx - r)), int(max(0, c.fcy - r))
+    x1, y1 = int(min(c.W, c.fcx + r)), int(min(c.H, c.fcy + r))
+    crop = np.clip(c.img[y0:y1, x0:x1], 0, 255).astype(np.uint8)
+    im = Image.fromarray(crop).resize((int(size), int(size)), Image.LANCZOS).convert('RGBA')
+    im.putalpha(rrect_mask(int(size), int(size), size / 2)); return im
+
+def grab_frames(times, W, H):
+    out = []
+    for t in times:
+        b = subprocess.run(['ffmpeg', '-v', 'error', '-ss', f'{t:.2f}', '-i', SOURCE['path'], '-frames:v', '1', '-vf', f'scale={W}:{H}',
+                            '-f', 'rawvideo', '-pix_fmt', 'rgb24', '-'], capture_output=True).stdout
+        if len(b) >= W * H * 3: out.append(np.frombuffer(b[:W * H * 3], np.uint8).reshape(H, W, 3))
+    return out
+
+
+# ================================================================= 4. زجاج / glass
+@effect('glass', 'زجاج', 'Frosted-glass widgets fill the screen around your head: a stat, your profile, a chart, a mini reel and a trending pill')
+class Glass(Base):
+    def behind(self, c, e):
+        a = e.env(c.t, 0.01, 0.3); lt = e.lt(c.t)
+        if a <= 0: return
+        W, H = c.W, c.H; ar = lang(e) == 'ar'; acc = hexcol(e.get('accent'), GOLD)
+        top = max(H * 0.045, c.fy - H * 0.21)
+        fy0, fx0, fx1 = c.fy, c.fx, c.fx + c.fw
+        def pop(i):
+            k = back_out((lt - 0.05 - i * 0.11) / 0.42); return clamp(k, 0, 1.2)
+        def bob(i): return math.sin(lt * 2.1 + i * 1.7) * W * 0.006
+        # 1 · big stat (top-left)
+        k = pop(0)
+        if k > 0:
+            w, h = W * 0.4, W * 0.4; cx, cy = W * 0.05 + w / 2, top + h / 2 + bob(0)
+            s = 0.8 + 0.2 * min(k, 1.1); glass(c.behind, cx, cy, w * s, h * s, alpha=a * clamp(k))
+            card = Image.new('RGBA', (int(w), int(h)), (0, 0, 0, 0)); d = ImageDraw.Draw(card)
+            d.ellipse([w * 0.08, w * 0.1, w * 0.08 + w * 0.05, w * 0.15], fill=acc + (255,))
+            card_text(d, (w * 0.16, w * 0.125), e.get('title', 'إنستغرام' if ar else 'Instagram'), ui_font(e, w * 0.07, 600), (255, 255, 255, 235), 'lm')
+            card_text(d, (w * 0.08, w * 0.2), count(e.get('text', '1.2M'), (lt - 0.2) / 1.1), font('inter', w * 0.25, 800), (255, 255, 255, 255))
+            card_text(d, (w * 0.09, w * 0.53), e.get('label', 'متابع' if ar else 'followers'), ui_font(e, w * 0.075, 500), (255, 255, 255, 220))
+            pts = [(w * (0.08 + 0.84 * i / 9), h * (0.9 - 0.2 * (0.3 + 0.7 * (i / 9) ** 1.6) - 0.03 * math.sin(i * 1.9))) for i in range(10)]
+            n = max(2, int(10 * clamp((lt - 0.3) / 0.9)))
+            d.line(pts[:n], fill=(140, 255, 170, 255), width=max(3, int(w * 0.012)), joint='curve')
+            paste(c.behind, card.resize((int(w * s), int(h * s))) if s != 1 else card, cx, cy, a * clamp(k))
+        # 2 · profile (top-right)
+        k = pop(1)
+        if k > 0:
+            w, h = W * 0.5, W * 0.17; cx, cy = W * 0.95 - w / 2, top + h / 2 + bob(1)
+            s = 0.8 + 0.2 * min(k, 1.1); glass(c.behind, cx, cy, w * s, h * s, alpha=a * clamp(k))
+            card = Image.new('RGBA', (int(w), int(h)), (0, 0, 0, 0)); d = ImageDraw.Draw(card)
+            av = face_chip(c, h * 0.66); card.alpha_composite(av, (int(h * 0.17), int(h * 0.17)))
+            tx = h * 0.98; avail = w - h * 0.12 - h * 0.9 - h * 0.1 - tx
+            nm = e.get('name', 'متابع جديد' if ar else 'New follower')
+            card_text(d, (tx, h * 0.36), nm, fit_font('cairo' if is_ar(nm) else 'inter', nm, avail, h * 0.2, 700, 10), (255, 255, 255, 255), 'lm')
+            card_text(d, (tx, h * 0.64), e.get('handle', '+1,240 اليوم' if ar else '+1,240 today'), ui_font(e, h * 0.15, 500), (255, 255, 255, 210), 'lm')
+            followed = lt > 0.9
+            bw, bh = h * 0.9, h * 0.32; bx = w - h * 0.12 - bw; by = h / 2 - bh / 2
+            if followed: d.rounded_rectangle([bx, by, bx + bw, by + bh], bh / 2, fill=(255, 255, 255, 60), outline=(255, 255, 255, 170), width=2)
+            else: d.rounded_rectangle([bx, by, bx + bw, by + bh], bh / 2, fill=acc + (255,))
+            lab = ('متابَع' if ar else 'Following') if followed else ('تابع' if ar else 'Follow')
+            card_text(d, (bx + bw / 2, h / 2), lab, ui_font(e, h * 0.13, 700), (40, 25, 15, 255) if not followed else (255, 255, 255, 255), 'mm')
+            paste(c.behind, card.resize((int(w * s), int(h * s))) if s != 1 else card, cx, cy, a * clamp(k))
+        e.cache['a'] = a
+
+    def front(self, c, e):
+        a = e.env(c.t, 0.01, 0.3); lt = e.lt(c.t)
+        if a <= 0: return
+        W, H = c.W, c.H; ar = lang(e) == 'ar'; acc = hexcol(e.get('accent'), GOLD)
+        DST = c.front; fy0, fx0, fx1 = c.fy, c.fx, c.fx + c.fw
+        def pop(i):
+            k = back_out((lt - 0.05 - i * 0.11) / 0.42); return clamp(k, 0, 1.2)
+        def bob(i): return math.sin(lt * 2.1 + i * 1.7) * W * 0.006
+        # 3 · views chart (right, beside the head)
+        k = pop(2)
+        if k > 0:
+            w, h = W * 0.3, W * 0.36; cx = W * 0.965 - w / 2; cy = max(fy0 + c.fh + H * 0.02 + h / 2, H * 0.47) + bob(2)
+            s = 0.8 + 0.2 * min(k, 1.1); glass(DST, cx, cy, w * s, h * s, alpha=a * clamp(k))
+            card = Image.new('RGBA', (int(w), int(h)), (0, 0, 0, 0)); d = ImageDraw.Draw(card)
+            card_text(d, (w * 0.1, h * 0.1), e.get('views_label', 'المشاهدات' if ar else 'Views'), ui_font(e, w * 0.09, 600), (255, 255, 255, 230))
+            card_text(d, (w * 0.1, h * 0.2), count(e.get('views', '672K'), (lt - 0.35) / 1.0), font('inter', w * 0.17, 800), (255, 255, 255, 255))
+            vals = [0.35, 0.5, 0.42, 0.68, 1.0]; bwid = w * 0.12
+            for i, v in enumerate(vals):
+                g = ease_out((lt - 0.45 - i * 0.07) / 0.4); bh_ = h * 0.38 * v * g
+                x = w * 0.1 + i * (bwid + w * 0.045)
+                d.rounded_rectangle([x, h * 0.9 - bh_, x + bwid, h * 0.9], bwid * 0.3, fill=(acc if i == 4 else (255, 255, 255)) + (255 if i == 4 else 150,))
+            card_text(d, (w * 0.9, h * 0.1), e.get('growth', '+38%'), font('inter', w * 0.08, 700), (140, 255, 170, 255), 'ra')
+            paste(DST, card.resize((int(w * s), int(h * s))) if s != 1 else card, cx, cy, a * clamp(k))
+        # 4 · mini reel (left, beside the head)
+        k = pop(3)
+        if k > 0:
+            w, h = W * 0.26, W * 0.26 * 16 / 9 * 0.82; cx = W * 0.035 + w / 2; cy = max(fy0 + c.fh * 0.6 + h / 2, H * 0.42) + bob(3)
+            s = 0.8 + 0.2 * min(k, 1.1); ww, hh = w * s, h * s
+            glass(DST, cx, cy, ww, hh, alpha=a * clamp(k))
+            pad = ww * 0.06; iw, ih = int(ww - 2 * pad), int(hh - 2 * pad - ww * 0.12)
+            crop = np.clip(c.img, 0, 255).astype(np.uint8)
+            src_h = int(c.W * ih / iw); y0 = int(clamp(c.fcy - src_h * 0.4, 0, c.H - src_h))
+            th = Image.fromarray(crop[y0:y0 + src_h]).resize((iw, ih), Image.LANCZOS).convert('RGBA'); th.putalpha(rrect_mask(iw, ih, ww * 0.06))
+            paste(DST, th, cx, cy - hh / 2 + pad + ih / 2, a * clamp(k))
+            bar = Image.new('RGBA', (iw, int(ww * 0.12)), (0, 0, 0, 0)); bd = ImageDraw.Draw(bar)
+            pr = (lt * 0.35) % 1
+            bd.rounded_rectangle([0, bar.size[1] * 0.4, iw, bar.size[1] * 0.6], 4, fill=(255, 255, 255, 90))
+            bd.rounded_rectangle([0, bar.size[1] * 0.4, iw * pr, bar.size[1] * 0.6], 4, fill=acc + (255,))
+            paste(DST, bar, cx, cy + hh / 2 - pad - bar.size[1] / 2, a * clamp(k))
+        k = back_out((lt - 0.5) / 0.4)
+        if k <= 0: return
+        pre = e.get('pill', 'ترند توّا' if ar else 'Trending now')
+        f = ui_font(e, W * 0.048, 700); tw = text_w(f, pre) + W * 0.06
+        ph = W * 0.11; pw = tw + ph * 0.9; cy = H * 0.885
+        s = 0.8 + 0.2 * min(k, 1.1)
+        glass(c.front, W / 2, cy, pw * s, ph * s, r=ph * s / 2, alpha=a * clamp(k), dark=0.25)
+        pill = Image.new('RGBA', (int(pw), int(ph)), (0, 0, 0, 0)); d = ImageDraw.Draw(pill)
+        d.ellipse([ph * 0.32, ph * 0.38, ph * 0.32 + ph * 0.24, ph * 0.62], fill=acc + (255,))
+        card_text(d, (pw / 2 + ph * 0.15, ph / 2), pre, f, (255, 255, 255, 255), 'mm')
+        paste(c.front, pill.resize((int(pw * s), int(ph * s))), W / 2, cy, a * clamp(k))
+
+
+# ================================================================= 5. جرايد / news
+EN_WORDS = ('the market said today after a week of sharp moves creators across every platform now edit faster than ever '
+            'analysts expect growth while audiences demand more original stories new tools change how video is made and shared '
+            'brands follow the trend as feeds fill with short clips that travel further than any campaign before').split()
+AR_WORDS = ('قال الخبراء اليوم إن صناعة المحتوى تتغير بسرعة كبيرة وإن الجمهور يبحث عن قصص جديدة كل يوم '
+            'وتشير الأرقام إلى نمو واضح في المشاهدات والمتابعين على كل المنصات مع ظهور أدوات جديدة للمونتاج '
+            'والعلامات التجارية تتابع هذا التحول عن قرب بينما تنتشر المقاطع القصيرة أسرع من أي حملة سابقة').split()
+MASTHEADS_EN = ['THE DAILY POST', 'Morning Herald', 'THE TIMES REPORT', 'Evening Standard', 'WEEKEND EDITION', 'The Observer Daily']
+MASTHEADS_AR = ['الصباح', 'الشروق', 'الأخبار اليوم', 'الجريدة', 'المساء', 'صوت الناس']
+PAPERS = [(240, 235, 224), (246, 243, 236), (232, 222, 202), (238, 238, 232), (228, 216, 192), (244, 238, 226)]
+
+@effect('news', 'جرايد', 'Newspaper pages fill the wall behind you and cut every beat, your word locked in a red box above your head')
+class News(Base):
+    def page(self, c, e, i):
+        key = ('page', i)
+        if key in e.cache: return e.cache[key]
+        W, H = c.W, c.H; rnd = random.Random(i * 7919 + 3)
+        word = e.get('text', 'Social'); ar = is_ar(word)
+        words = AR_WORDS if ar else EN_WORDS
+        paper = PAPERS[i % len(PAPERS)]
+        im = Image.new('RGB', (W, H), paper); d = ImageDraw.Draw(im)
+        ink = (28, 24, 22)
+        # masthead + rules
+        mh = (MASTHEADS_AR if ar else MASTHEADS_EN)[i % 6]
+        mf = fit_font('amiri' if ar else 'serif', mh, W * 0.9, W * 0.13, None if ar else 900)
+        d.text((W / 2, H * 0.055), mh, font=mf, fill=ink, anchor='mm', **tkw(mh))
+        for yy in (H * 0.1, H * 0.106): d.line([(W * 0.04, yy), (W * 0.96, yy)], fill=ink, width=3 if yy == H * 0.1 else 1)
+        datef = font('cairo' if ar else 'inter', W * 0.022, 500)
+        meta = ('العدد ' + str(1200 + i * 37) + '  ·  الثلاثاء') if ar else (f'VOL. {12 + i}  ·  TUESDAY  ·  ${1 + i % 3}.50')
+        d.text((W / 2, H * 0.118), meta, font=datef, fill=ink, anchor='mm', **tkw(meta))
+        # big headline
+        hl = ' '.join(rnd.sample(words, 4)).capitalize() if not ar else ' '.join(rnd.sample(words, 4))
+        hf = fit_font('amiri' if ar else 'serif', hl, W * 0.92, W * (0.085 + 0.02 * (i % 3)), None if ar else 800)
+        d.text((W / 2, H * 0.16), hl, font=hf, fill=ink, anchor='mm', **tkw(hl))
+        # body columns
+        ncol = 3 if i % 2 == 0 else 2; gut = W * 0.03; cw = (W * 0.92 - gut * (ncol - 1)) / ncol
+        bs = int(W * (0.026 + 0.006 * (i % 3))); bf = font('amiri-reg' if ar else 'serif', bs, None if ar else 400)
+        y_start = H * 0.205
+        for col in range(ncol):
+            x0 = W * 0.04 + col * (cw + gut); y = y_start
+            if col < ncol - 1: d.line([(x0 + cw + gut / 2, y_start), (x0 + cw + gut / 2, H * 0.97)], fill=(150, 145, 135), width=1)
+            while y < H * 0.97:
+                if rnd.random() < 0.07:  # sub-headline
+                    sh = ' '.join(rnd.sample(words, 3)); sf = font('amiri' if ar else 'serif', bs * 1.5, None if ar else 800)
+                    if text_w(sf, sh) < cw: d.text((x0 + (cw if ar else 0), y), sh, font=sf, fill=ink, anchor='ra' if ar else 'la', **tkw(sh)); y += bs * 2.1; continue
+                line = ''
+                while True:
+                    wd = rnd.choice(words); cand = (line + ' ' + wd).strip()
+                    if text_w(bf, cand) > cw: break
+                    line = cand
+                d.text((x0 + (cw if ar else 0), y), line, font=bf, fill=(60, 55, 50), anchor='ra' if ar else 'la', **tkw(line))
+                y += bs * 1.45
+                if rnd.random() < 0.06: y += bs
+        # paper grain
+        arr = np.asarray(im, np.float32); noise = np.random.default_rng(i).normal(0, 5, arr.shape[:2])[..., None]
+        arr = np.clip(arr + noise, 0, 255)
+        e.cache[key] = arr; return arr
+
+    def keyline(self, c, e, i):
+        key = ('key', i)
+        if key in e.cache: return e.cache[key]
+        W = c.W; word = e.get('text', 'Social'); ar = is_ar(word); rnd = random.Random(i * 131)
+        words = AR_WORDS if ar else EN_WORDS
+        kf = font('amiri' if ar else 'serif', W * 0.075, None if ar else 700)
+        left = ' '.join(rnd.sample(words, 4)); right = ' '.join(rnd.sample(words, 4))
+        hw = text_w(kf, word); bh = int(kf.size * 1.5)
+        img = Image.new('RGBA', (int(W * 3), bh), (0, 0, 0, 0)); d = ImageDraw.Draw(img)
+        cx = img.size[0] / 2; pad = kf.size * 0.25
+        red = hexcol(e.get('color'), (214, 40, 40))
+        d.rectangle([cx - hw / 2 - pad, 0, cx + hw / 2 + pad, bh], fill=red + (255,))
+        d.text((cx, bh / 2), word, font=kf, fill=(255, 255, 255, 255), anchor='mm', **tkw(word))
+        # surrounding sentence (reading order respected)
+        before, after = (right, left) if ar else (left, right)
+        d.text((cx - hw / 2 - pad * 2, bh / 2), before, font=kf, fill=(30, 26, 24, 255), anchor='rm', **tkw(before))
+        d.text((cx + hw / 2 + pad * 2, bh / 2), after, font=kf, fill=(30, 26, 24, 255), anchor='lm', **tkw(after))
+        e.cache[key] = (img, bh); return e.cache[key]
+
+    def camera(self, c, e):
+        lt = e.lt(c.t); beat = float(e.get('beat', 0.24))
+        i = int(lt / beat); ph = lt - i * beat
+        e.cache['i'] = i; e.cache['ph'] = ph
+
+    def behind(self, c, e):
+        a = e.env(c.t, 0.06, 0.12)
+        if a <= 0: return
+        W, H = c.W, c.H; i = e.cache.get('i', 0); ph = e.cache.get('ph', 0)
+        pg = self.page(c, e, i).copy()
+        # keep the word in the same place on every page, just above the head
+        ky = clamp(c.fy - c.fh * 0.6 - H * 0.04, H * 0.15, H * 0.5)
+        img, bh = self.keyline(c, e, i % 6)
+        paper = np.array(PAPERS[i % len(PAPERS)], np.float32)
+        top = int(H * 0.109) if ky < H * 0.27 else int(ky - bh * 0.8)
+        pg[top:int(ky + bh * 0.8)] = paper
+        paste(pg, img, W / 2, ky)
+        # punch on every cut
+        z = 1 + 0.035 * (1 - ease_out(ph / 0.12))
+        if z > 1.001:
+            M = np.array([[z, 0, W / 2 * (1 - z)], [0, z, ky * (1 - z)]], np.float32)
+            pg = cv2.warpAffine(pg, M, (W, H), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT)
+        # your shadow falls on the paper
+        sh = cv2.GaussianBlur(np.roll(np.roll(c.mask, int(W * 0.025), 1), int(H * 0.012), 0), (0, 0), W * 0.02)
+        pg = pg * (1 - 0.42 * sh[..., None])
+        flash = 0.25 * (1 - clamp(ph / 0.05))
+        pg = np.minimum(255, pg + 255 * flash)
+        c.behind[:] = c.behind * (1 - a) + pg * a
+        c.person_dim = 1.0 + 0.04 * a
+
+
+# ================================================================= 6. زوم / zoom
+@effect('zoom', 'زوم', 'The camera pushes into one side and a glass graph pops beside your head, pulls back, then the other side with a second graph')
+class Zoom(Base):
+    def plan(self, c, e):
+        lt, d = e.lt(c.t), e.d; zmax = clamp(float(e.get('zoom', 1.75)), 1.1, 2.0)
+        half = d / 2
+        side = 0 if lt < half else 1; p = (lt - side * half) / half
+        k = ease_inout(p / 0.28) * (1 - ease_inout((p - 0.78) / 0.22))
+        return side, p, k, 1 + (zmax - 1) * k
+    def camera(self, c, e):
+        side, p, k, z = self.plan(c, e)
+        sx = -1 if side == 0 else 1
+        px = clamp(c.fcx + sx * c.W * 0.24, c.W * 0.05, c.W * 0.95); py = max(0, c.fy - c.fh * 0.25)
+        c.zoom(z, px, py)
+        e.cache['state'] = (side, p, k)
+    def front(self, c, e):
+        side, p, k = e.cache.get('state', (0, 0, 0))
+        kk = back_out((p - 0.22) / 0.25) * (1 - ease_inout((p - 0.74) / 0.16))
+        if kk <= 0.01: return
+        W, H = c.W, c.H; ar = lang(e) == 'ar'; acc = hexcol(e.get('accent'), GOLD)
+        labels = [s.strip() for s in str(e.get('text', 'المتابعين|المشاهدات' if ar else 'Followers|Views')).split('|')] + ['', '']
+        tos = [s.strip() for s in str(e.get('to', '197K|672K')).split('|')] + ['100', '100']
+        w, h = W * 0.46, W * 0.4
+        if c.fcx > W / 2: cx = max(W * 0.03 + w / 2, min(c.fx - W * 0.03 - w / 2, W * 0.5))
+        else: cx = min(W * 0.97 - w / 2, max(c.fx + c.fw + W * 0.03 + w / 2, W * 0.5))
+        cy = clamp(c.fcy - c.fh * 0.15, h / 2 + H * 0.04, H * 0.55)
+        s = 0.75 + 0.25 * min(kk, 1.1); a = clamp(kk)
+        glass(c.front, cx, cy, w * s, h * s, alpha=a, dark=0.12)
+        card = Image.new('RGBA', (int(w), int(h)), (0, 0, 0, 0)); d = ImageDraw.Draw(card)
+        gp = clamp((p - 0.3) / 0.4)
+        card_text(d, (w * 0.08, h * 0.1), labels[side], ui_font(e, w * 0.075, 600), (255, 255, 255, 230))
+        card_text(d, (w * 0.08, h * 0.2), count(tos[side], gp), font('inter', w * 0.17, 800), (255, 255, 255, 255))
+        badge = e.get('growth', '+24%|+41%').split('|') + ['', '']
+        card_text(d, (w * 0.92, h * 0.12), badge[side], font('inter', w * 0.065, 700), (140, 255, 170, 255), 'ra')
+        x0, x1, y0, y1 = w * 0.08, w * 0.92, h * 0.5, h * 0.9
+        for g in range(4):
+            yy = y0 + (y1 - y0) * g / 3; d.line([(x0, yy), (x1, yy)], fill=(255, 255, 255, 40), width=1)
+        if side == 0:
+            n = 24; pts = []
+            for j in range(n):
+                tt = j / (n - 1); v = 0.12 + 0.78 * tt ** 1.7 + 0.05 * math.sin(tt * 9)
+                pts.append((x0 + (x1 - x0) * tt, y1 - (y1 - y0) * v))
+            m = max(2, int(n * gp))
+            poly = pts[:m] + [(pts[m - 1][0], y1), (x0, y1)]
+            area = Image.new('L', card.size, 0); ImageDraw.Draw(area).polygon(poly, fill=90)
+            card.alpha_composite(solid(area.filter(ImageFilter.GaussianBlur(4)), (120, 255, 160)))
+            d = ImageDraw.Draw(card); d.line(pts[:m], fill=(140, 255, 170, 255), width=max(4, int(w * 0.013)), joint='curve')
+            ex, ey = pts[m - 1]; rr = w * 0.018
+            d.ellipse([ex - rr * 2, ey - rr * 2, ex + rr * 2, ey + rr * 2], fill=(140, 255, 170, 70)); d.ellipse([ex - rr, ey - rr, ex + rr, ey + rr], fill=(255, 255, 255, 255))
+        else:
+            vals = [0.3, 0.45, 0.4, 0.62, 0.55, 0.8, 1.0]; nb = len(vals); bw = (x1 - x0) / nb * 0.62
+            for j, v in enumerate(vals):
+                g = ease_out((gp * 1.4 - j * 0.08)); bh = (y1 - y0) * v * clamp(g)
+                bx = x0 + (x1 - x0) * j / nb + (x1 - x0) / nb * 0.19
+                d.rounded_rectangle([bx, y1 - bh, bx + bw, y1], bw * 0.3, fill=(acc + (255,)) if j == nb - 1 else (255, 255, 255, 150))
+        paste(c.front, card.resize((int(w * s), int(h * s))), cx, cy, a)
+
+
+# ================================================================= 7. مدار / orbit
+@effect('orbit', 'مدار', 'Eight looks of you orbit your head in a tilted 3D ring: behind you at the top, passing under your chin at the front')
+class Orbit(Base):
+    def thumbs(self, c, e):
+        if 'thumbs' in e.cache: return e.cache['thumbs']
+        n = int(e.get('count', 8)); W = c.W
+        tw = int(W * float(e.get('size', 0.22))); th = int(tw * 16 / 9)
+        folder = e.get('images')
+        imgs = []
+        if folder and os.path.isdir(folder):
+            for f in sorted(os.listdir(folder)):
+                if f.lower().endswith(('.png', '.jpg', '.jpeg', '.webp')): imgs.append(np.asarray(Image.open(os.path.join(folder, f)).convert('RGB')))
+        if not imgs:
+            dur = SOURCE['dur'] or 5
+            imgs = grab_frames([dur * (0.08 + 0.84 * j / max(1, n - 1)) for j in range(n)], 360, 640)
+        looks = ['none', 'bw', 'warm', 'cool', 'none', 'bw', 'warm', 'pop']
+        views = e.get('views', '12.4K|98K|1.1M|45K|230K|8.9K|512K|77K').split('|')
+        out = []; acc = hexcol(e.get('accent'), GOLD)
+        for j in range(n):
+            src = imgs[j % len(imgs)].astype(np.float32); lk = looks[j % len(looks)]
+            if lk == 'bw': src = grade(src, 'bw')
+            elif lk == 'warm': src = grade(src, 'warm')
+            elif lk == 'cool': src = np.clip((src * np.array([0.9, 1.0, 1.12]) - 128) * 1.1 + 128, 0, 255)
+            elif lk == 'pop': src = np.clip((src - 128) * 1.25 + 128, 0, 255)
+            h0, w0 = src.shape[:2]; tgt = 9 / 16
+            if w0 / h0 > tgt: cw = int(h0 * tgt); src = src[:, (w0 - cw) // 2:(w0 - cw) // 2 + cw]
+            else: ch = int(w0 / tgt); src = src[:ch]
+            im = Image.fromarray(src.astype(np.uint8)).resize((tw, th), Image.LANCZOS).convert('RGBA')
+            d = ImageDraw.Draw(im)
+            gr = Image.linear_gradient('L').resize((tw, th // 3)); shade = Image.new('RGBA', (tw, th // 3), (0, 0, 0, 0)); shade.putalpha(gr.point(lambda v: int(v * 0.7)))
+            im.alpha_composite(shade, (0, th - th // 3))
+            vf = font('inter', tw * 0.11, 700); v = views[j % len(views)]
+            d.polygon([(tw * 0.08, th * 0.905), (tw * 0.08, th * 0.955), (tw * 0.13, th * 0.93)], fill=(255, 255, 255, 255))
+            d.text((tw * 0.17, th * 0.93), v, font=vf, fill=(255, 255, 255, 255), anchor='lm')
+            d.rounded_rectangle([1, 1, tw - 2, th - 2], tw * 0.09, outline=acc + (255,), width=max(2, tw // 70))
+            im.putalpha(Image.fromarray(np.minimum(np.asarray(im.getchannel('A')), np.asarray(rrect_mask(tw, th, tw * 0.09)))))
+            out.append(im)
+        e.cache['thumbs'] = out; return out
+    def layout(self, c, e):
+        lt = e.lt(c.t); th_ = self.thumbs(c, e); n = len(th_); W, H = c.W, c.H
+        tw, th = th_[0].size
+        grow = ease_out(lt / 0.6); fade = clamp((e.d - lt) / 0.3)
+        cx = clamp(c.fcx, W * 0.42, W * 0.58)
+        back_y = c.fy - H * 0.07
+        front_y = c.fy + c.fh + H * 0.03 + th * 1.08 / 2
+        cy, ry = (back_y + front_y) / 2, (front_y - back_y) / 2
+        rx = W * float(e.get('radius', 0.41)) * (0.55 + 0.45 * grow)
+        base = lt * 2 * math.pi * float(e.get('speed', 0.22)) + math.pi * 0.15
+        items = []
+        for j in range(n):
+            th0 = base + 2 * math.pi * j / n
+            z = math.cos(th0)
+            x = cx + rx * math.sin(th0); y = cy + ry * z * (0.6 + 0.4 * grow)
+            s = (0.62 + 0.42 * (z + 1) / 2) * (0.7 + 0.3 * grow)
+            items.append((z, x, y, s, th_[j]))
+        items.sort(key=lambda it: it[0])
+        return items, grow * fade
+    def behind(self, c, e):
+        items, a = self.layout(c, e)
+        for z, x, y, s, im in items:
+            if z >= 0: continue
+            self.card(c.behind, im, x, y, s, a * (0.75 + 0.25 * (z + 1)), dim=0.55 + 0.45 * (z + 1))
+    def front(self, c, e):
+        items, a = self.layout(c, e)
+        for z, x, y, s, im in items:
+            if z < 0: continue
+            self.card(c.front, im, x, y, s, a, dim=1.0)
+    @staticmethod
+    def card(dst, im, x, y, s, a, dim):
+        w, h = int(im.size[0] * s), int(im.size[1] * s)
+        im2 = im.resize((w, h), Image.BILINEAR)
+        if dim < 0.999:
+            arr = np.asarray(im2, np.float32).copy(); arr[..., :3] *= dim; im2 = Image.fromarray(arr.astype(np.uint8), 'RGBA')
+        sm = Image.new('L', (w + 80, h + 80), 0); sm.paste(im2.getchannel('A'), (40, 40))
+        paste(dst, solid(sm.filter(ImageFilter.GaussianBlur(16)), (0, 0, 0), 0.45), x + w * 0.03, y + h * 0.05, a)
+        paste(dst, im2, x, y, a)
+
+
 # ---------------------------------------------------------------- renderer
 def probe(path):
     j = json.loads(subprocess.run(['ffprobe', '-v', 'error', '-select_streams', 'v:0', '-show_entries',
@@ -490,6 +917,7 @@ def main():
     fx = load_plan(a)
     w, h, fps, dur = probe(a.input); W, H = out_size(w, h, a.width)
     for e in fx: e.end = min(e.end, dur)
+    SOURCE['path'], SOURCE['dur'] = a.input, dur
     vis = Vision(W, H)
     try:
         run(a, fx, vis, W, H, fps, dur)

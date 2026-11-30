@@ -1,6 +1,6 @@
 # Fonts
 
-All fonts are free and keep their own licences (included in this folder).
+All fonts are free and keep their own licences (included in this folder). The font files are downloaded on first setup by `scripts/fetch_assets.py` from Google Fonts.
 
 | File | Font | Licence |
 |---|---|---|

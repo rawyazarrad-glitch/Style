@@ -20,7 +20,7 @@ git clone https://github.com/rawyazarrad-glitch/style ~/.claude/skills/style
 > **"Install the skill from github.com/rawyazarrad-glitch/style into ~/.claude/skills/style"**
 > وهو يركّبها وحدو.
 
-أول مرة تستعملها، Claude يحضّر روحو وحدو (دقيقتين تقريباً). يلزمو `ffmpeg` وPython، وكان موش موجودين يركّبهم.
+أول مرة تستعملها، Claude يحضّر روحو وحدو (دقيقتين تقريباً): يركّب `ffmpeg` وPython كان موش موجودين، وينزّل الخطوط والنماذج المجانية من مصادرها الرسمية.
 
 ## الاستعمال · Use it
 

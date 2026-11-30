@@ -2,3 +2,7 @@
 __pycache__/
 *.pyc
 *.video.mp4
+fonts/*.ttf
+models/*.onnx
+models/*.tflite
+*.part

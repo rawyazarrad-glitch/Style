@@ -11,7 +11,7 @@ PYBIN=.venv/bin/python; [ -x .venv/Scripts/python.exe ] && PYBIN=.venv/Scripts/p
 
 check() { "$PYBIN" -c "import mediapipe, cv2, PIL, numpy; from PIL import features; import sys; sys.exit(0 if features.check('raqm') else 3)"; }
 
-if [ -x "$PYBIN" ] && check 2>/dev/null; then echo READY; exit 0; fi
+if [ -x "$PYBIN" ] && check 2>/dev/null; then "$PYBIN" scripts/fetch_assets.py || exit 1; echo READY; exit 0; fi
 
 if [ ! -x "$PYBIN" ]; then
   PY=""
@@ -25,6 +25,7 @@ fi
 
 "$PYBIN" -m pip install -q --upgrade pip
 "$PYBIN" -m pip install -q -r requirements.txt
+"$PYBIN" scripts/fetch_assets.py || exit 1
 
 set +e; check; rc=$?; set -e
 if [ $rc -eq 3 ]; then
